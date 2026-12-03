@@ -1,8 +1,27 @@
 import CustomerInfo from '../models/CustomerInfo.js';
+import Admin from '../models/Admin.js';
 import { sendDeviceCommand } from '../services/fcmService.js';
 import { buildProvisioningPayload } from '../services/qrService.js';
 
-// 1. Save Customer & Enroll Phone (Single Button Action)
+async function getScopedCustomerFilter(reqUser) {
+  if (!reqUser) return {};
+  if (reqUser.role === 'admin' || reqUser.role === 'superadmin') {
+    return {};
+  }
+  if (reqUser.role === 'manager') {
+    const subDealers = await Admin.find({ createdBy: reqUser._id, role: 'dealer' }).select('_id');
+    const dealerIds = subDealers.map((d) => d._id);
+    return {
+      $or: [
+        { managerId: reqUser._id },
+        { createdBy: { $in: dealerIds } },
+      ],
+    };
+  }
+  // Dealer -> sirf apne create kiye gaye customers
+  return { createdBy: reqUser._id };
+}
+
 export const saveCustomerInfo = async (req, res, next) => {
   try {
     const {
@@ -19,13 +38,11 @@ export const saveCustomerInfo = async (req, res, next) => {
       totalEmis,
     } = req.body;
 
-    // Check karein ki IMEI 1 pehle se registered to nahi hai
     const existing = await CustomerInfo.findOne({ imei1 });
     if (existing) {
       return res.status(400).json({ success: false, message: 'IMEI 1 already registered!' });
     }
 
-    // Ek hi document me sab save karein
     const customerRecord = await CustomerInfo.create({
       customerPhoto: customerPhoto || '',
       name,
@@ -35,12 +52,13 @@ export const saveCustomerInfo = async (req, res, next) => {
       address: address || 'Kalwara, Jaipur',
       imei1,
       imei2: imei2 || '',
-      model: model || 'Android Smartphone',
-      emiAmount: Number(emiAmount) || 0,
-      totalEmis: Number(totalEmis) || 6,
+      model: model || 'Syncing...',
+      emiAmount: emiAmount ? Number(emiAmount) : 0,
+      totalEmis: totalEmis ? Number(totalEmis) : 0,
+      createdBy: req.admin?._id || null,
+      managerId: req.admin?.createdBy || null, // Dealer ka manager automatically link hoga
     });
 
-    // 6-Tap QR Code payload banayein
     const qrPayload = buildProvisioningPayload(imei1);
 
     res.status(201).json({
@@ -54,31 +72,40 @@ export const saveCustomerInfo = async (req, res, next) => {
   }
 };
 
-// 2. Get All Saved Customers & Devices
 export const getAllCustomerInfo = async (req, res, next) => {
   try {
-    const list = await CustomerInfo.find().sort({ createdAt: -1 });
+    const filter = await getScopedCustomerFilter(req.admin);
+    const list = await CustomerInfo.find(filter)
+      .populate('createdBy', 'name phone shopName district')
+      .sort({ createdAt: -1 });
     res.json({ success: true, customers: list });
   } catch (err) {
     next(err);
   }
 };
 
-// 3. Force Lock Phone
 export const lockCustomerPhone = async (req, res, next) => {
   try {
     const { id, amount, reason } = req.body;
     const record = await CustomerInfo.findById(id);
     if (!record) return res.status(404).json({ success: false, message: 'Customer record not found' });
 
+    const dealer = req.admin || {};
+
     record.isLocked = true;
-    record.lockReason = reason || 'EMI Overdue - Balaji Communication';
+    record.lockReason = reason || `Device Locked by ${dealer.shopName || 'Balaji Communication'}`;
     await record.save();
 
-    await sendDeviceCommand(record.fcmToken, 'LOCK_DEVICE', {
-      amount: amount || record.emiAmount,
-      reason: record.lockReason,
-    });
+    if (record.fcmToken) {
+      await sendDeviceCommand(record.fcmToken, 'LOCK_DEVICE', {
+        amount: String(amount || record.emiAmount || 0),
+        reason: record.lockReason,
+        shopName: dealer.shopName || 'Balaji Communication',
+        dealerPhone: dealer.phone || '9636690689',
+        upiId: dealer.upiId || '',
+        upiQrImage: dealer.upiQrImage || '',
+      });
+    }
 
     res.json({ success: true, message: 'Device locked successfully', customer: record });
   } catch (err) {
@@ -86,7 +113,6 @@ export const lockCustomerPhone = async (req, res, next) => {
   }
 };
 
-// 4. Remote Unlock Phone
 export const unlockCustomerPhone = async (req, res, next) => {
   try {
     const { id } = req.body;
@@ -97,7 +123,9 @@ export const unlockCustomerPhone = async (req, res, next) => {
     record.lockReason = '';
     await record.save();
 
-    await sendDeviceCommand(record.fcmToken, 'UNLOCK_DEVICE');
+    if (record.fcmToken) {
+      await sendDeviceCommand(record.fcmToken, 'UNLOCK_DEVICE');
+    }
 
     res.json({ success: true, message: 'Device unlocked successfully', customer: record });
   } catch (err) {
@@ -105,10 +133,21 @@ export const unlockCustomerPhone = async (req, res, next) => {
   }
 };
 
-// 5. Sync Customer Phone (Public Route for Android App)
 export const syncCustomerPhone = async (req, res, next) => {
   try {
-    const { customerId, imei, imei1, fcmToken, battery, location } = req.body;
+    const {
+      customerId,
+      imei,
+      imei1,
+      fcmToken,
+      model,
+      osVersion,
+      battery,
+      location,
+      latitude,
+      longitude,
+    } = req.body;
+
     const targetImei = imei1 || imei;
 
     const query = customerId
@@ -119,8 +158,12 @@ export const syncCustomerPhone = async (req, res, next) => {
     if (!record) return res.status(404).json({ success: false, message: 'Device not found' });
 
     if (fcmToken) record.fcmToken = fcmToken;
-    if (battery !== undefined) record.battery = battery;
+    if (model) record.model = model;
+    if (osVersion) record.osVersion = osVersion;
+    if (battery !== undefined && battery !== null) record.battery = Number(battery);
     if (location) record.location = location;
+    if (latitude !== undefined && latitude !== null) record.latitude = Number(latitude);
+    if (longitude !== undefined && longitude !== null) record.longitude = Number(longitude);
     record.lastSync = new Date();
     await record.save();
 
@@ -136,13 +179,17 @@ export const syncCustomerPhone = async (req, res, next) => {
   }
 };
 
-// 6. Dashboard Summary Stats
 export const getStats = async (req, res, next) => {
   try {
-    const totalDevices = await CustomerInfo.countDocuments();
-    const lockedDevices = await CustomerInfo.countDocuments({ isLocked: true });
-    const overdueEmis = await Emi.find({ status: 'OVERDUE' });
-    const totalOverdueAmount = overdueEmis.reduce((sum, item) => sum + item.amount, 0);
+    const filter = await getScopedCustomerFilter(req.admin);
+    const totalDevices = await CustomerInfo.countDocuments(filter);
+    const lockedFilter = { ...filter, isLocked: true };
+    const lockedDevices = await CustomerInfo.countDocuments(lockedFilter);
+    const overdueRecords = await CustomerInfo.find(lockedFilter);
+    const totalOverdueAmount = overdueRecords.reduce(
+      (sum, item) => sum + (Number(item.emiAmount) || 0),
+      0
+    );
 
     res.json({
       success: true,
@@ -153,7 +200,34 @@ export const getStats = async (req, res, next) => {
   }
 };
 
-// 7. Permanent Release Device Owner (Remove Kit after Full EMI Payment)
+export const pingCustomerDevice = async (req, res, next) => {
+  try {
+    const { id } = req.body;
+    const record = await CustomerInfo.findById(id);
+    if (!record) {
+      return res.status(404).json({ success: false, message: 'Customer record not found' });
+    }
+
+    if (record.fcmToken) {
+      try {
+        await sendDeviceCommand(record.fcmToken, 'PING_DEVICE', {
+          timestamp: String(Date.now()),
+        });
+      } catch (fcmErr) {
+        console.error('FCM Ping Warning:', fcmErr.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      message: 'Live location sync request sent!',
+      customer: record,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export const releaseCustomerDevice = async (req, res, next) => {
   try {
     const { id } = req.body;
